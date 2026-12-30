@@ -19,6 +19,7 @@ import librosa
 from copy import deepcopy
 from tts.utils.text_utils.ph_tone_convert import split_ph_timestamp, split_ph
 from tts.utils.audio_utils.align import mel2token_to_dur
+from tts.utils.commons.device_utils import autocast_for_device
 
 ''' Graphme to phoneme function '''
 def g2p(self, text_inp):
@@ -26,13 +27,28 @@ def g2p(self, text_inp):
     txt_token = self.g2p_tokenizer('<BOT>' + text_inp + '<BOS>')['input_ids']
     input_ids = torch.LongTensor([txt_token+[145+self.speech_start_idx]]).to(self.device)
 
-    # model forward
-    with torch.cuda.amp.autocast(dtype=self.precision, enabled=True):
-        outputs = self.g2p_model.generate(input_ids, max_new_tokens=256, do_sample=True, top_k=1, eos_token_id=800+1+self.speech_start_idx)
-    
-    # process outputs
-    ph_tokens = outputs[:, len(txt_token):-1]-self.speech_start_idx
-    ph_pred, tone_pred = split_ph(ph_tokens[0])
+    # model forward: run in plain FP32 (no autocast). Mixed-precision logits
+    # overflow into inf/nan on some stacks, which makes HF sampling crash
+    # inside torch.multinomial (issues #101/#102).
+    attention_mask = torch.ones_like(input_ids)
+    pad_token_id = getattr(self.g2p_tokenizer, 'pad_token_id', None)
+    if pad_token_id is None:
+        pad_token_id = getattr(getattr(self.g2p_model, 'config', None), 'eos_token_id', None)
+    eos_token_id = 800+1+self.speech_start_idx
+    outputs = self.g2p_model.generate(
+        input_ids,
+        attention_mask=attention_mask,
+        pad_token_id=pad_token_id,
+        max_new_tokens=256, do_sample=True, top_k=1, eos_token_id=eos_token_id)
+
+    # process outputs: drop the trailing EOS only when generation actually
+    # stopped at EOS; if max_new_tokens truncated the sequence, the last
+    # token is a real phone and must be kept (issue #83).
+    generated = outputs[0, len(txt_token):]
+    if generated.numel() > 0 and int(generated[-1]) == eos_token_id:
+        generated = generated[:-1]
+    ph_tokens = generated-self.speech_start_idx
+    ph_pred, tone_pred = split_ph(ph_tokens)
     ph_pred, tone_pred = ph_pred[None, :].to(self.device), tone_pred[None, :].to(self.device)
     return ph_pred, tone_pred
 
@@ -46,7 +62,7 @@ def align(self, wav):
         token = torch.LongTensor([[798]]).to(self.device)
         audio_features = self.aligner_lm.embed_audio(mel)
         for i in range(768):
-            with torch.cuda.amp.autocast(dtype=self.precision, enabled=True):
+            with autocast_for_device(self.device, self.precision):
                 logits = self.aligner_lm.logits(token, audio_features, None)
                 token_pred = torch.argmax(F.softmax(logits[:, -1], dim=-1), 1)[None]
                 token = torch.cat([token, token_pred], dim=1)
@@ -85,7 +101,7 @@ def make_dur_prompt(self, mel2ph_ref, ph_ref, tone_ref):
     last_dur_pos_prompt = ctx_dur_tokens.shape[1]
     dur_spk_pos_ids_flat = range(0, last_dur_pos_prompt)
     dur_spk_pos_ids_flat = torch.LongTensor([dur_spk_pos_ids_flat]).to(self.device)
-    with torch.cuda.amp.autocast(dtype=self.precision, enabled=True):
+    with autocast_for_device(self.device, self.precision):
         _, incremental_state_dur_prompt = self.dur_model.infer(
             ph_ref, {'tone': tone_ref}, None, None, None,
             ctx_vqcodes=ctx_dur_tokens, spk_pos_ids_flat=dur_spk_pos_ids_flat, return_state=True)
@@ -101,7 +117,7 @@ def dur_pred(self, ctx_dur_tokens, incremental_state_dur_prompt, ph_pred, tone_p
     dur_spk_pos_ids_flat = torch.LongTensor([dur_spk_pos_ids_flat]).to(self.device)
     last_dur_pos_prompt = last_dur_pos_prompt + txt_len
 
-    with torch.cuda.amp.autocast(dtype=self.precision, enabled=True):
+    with autocast_for_device(self.device, self.precision):
         dur_pred = self.dur_model.infer(
             ph_pred, {'tone': tone_pred}, None, None, None,
             incremental_state=incremental_state_dur,
