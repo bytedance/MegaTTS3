@@ -14,23 +14,74 @@
 
 import io
 import os
+import shutil
 import subprocess
 
 import numpy as np
 from scipy.io import wavfile
-import pyloudnorm as pyln
 from pydub import AudioSegment
 
 
+def warn_if_ffmpeg_missing():
+    """Warn (once per call) when ffmpeg/ffprobe are not reachable.
+
+    pydub shells out to both executables for every non-trivial audio
+    operation; when they are missing the failure surfaces deep inside pydub
+    as a bare ``[WinError 2]`` (issue #133). Explicit
+    ``FFMPEG_PATH``/``FFPROBE_PATH`` env vars are honoured and also applied
+    to pydub's converter settings. Returns True when both are available.
+    """
+    ffmpeg_env = os.environ.get('FFMPEG_PATH')
+    if ffmpeg_env:
+        AudioSegment.converter = ffmpeg_env
+    ffprobe_env = os.environ.get('FFPROBE_PATH')
+    if ffprobe_env:
+        AudioSegment.ffprobe_path = ffprobe_env
+
+    missing = []
+    for name, env_path in (('ffmpeg', ffmpeg_env), ('ffprobe', ffprobe_env)):
+        found = (os.path.exists(env_path) if env_path else None) or shutil.which(env_path or name)
+        if not found:
+            missing.append(name)
+    if missing:
+        print(
+            f"| Warning: {', '.join(missing)} not found on PATH. Audio conversion "
+            f"will fail. Install ffmpeg (e.g. `conda install -c conda-forge ffmpeg` "
+            f"or winget) in the SAME environment/terminal you run from, or set "
+            f"FFMPEG_PATH/FFPROBE_PATH to the executables."
+        )
+    return not missing
+
+
+def latent_path_for_wav(wav_path):
+    """Derive the sibling ``.npy`` latent path for a prompt wav.
+
+    Uses ``splitext`` so only the final extension is replaced; the old
+    ``wav_path.replace('.wav', '.npy')`` corrupted paths whose directories
+    contained '.wav' and missed uppercase '.WAV' inputs.
+    """
+    return os.path.splitext(wav_path)[0] + '.npy'
+
+
 def to_wav_bytes(wav, sr, norm=False):
-    wav = wav.astype(float)
-    if norm:
+    wav = np.asarray(wav, dtype=float)
+    # NaN/inf samples would otherwise cast to int16 as 0/wraparound garbage
+    # with only a RuntimeWarning (issue #104). Sanitize, then clip to
+    # [-1, 1] so out-of-range peaks cannot wrap around in int16.
+    wav = np.nan_to_num(wav, nan=0.0, posinf=1.0, neginf=-1.0)
+    if norm and wav.size:
+        # Imported lazily: pyloudnorm is only needed for the optional
+        # normalization path, not for plain wav writing.
+        import pyloudnorm as pyln
         meter = pyln.Meter(sr)  # create BS.1770 meter
         loudness = meter.integrated_loudness(wav)
-        wav = pyln.normalize.loudness(wav, loudness, -18.0)
-        if np.abs(wav).max() >= 1:
+        # Silent input yields -inf loudness; normalizing by it produces NaNs.
+        if np.isfinite(loudness):
+            wav = pyln.normalize.loudness(wav, loudness, -18.0)
+            wav = np.nan_to_num(wav, nan=0.0, posinf=1.0, neginf=-1.0)
+        if wav.size and np.abs(wav).max() >= 1:
             wav = wav / np.abs(wav).max() * 0.95
-    wav = wav * 32767
+    wav = np.clip(wav, -1.0, 1.0) * 32767
     bytes_io = io.BytesIO()
     wavfile.write(bytes_io, sr, wav.astype(np.int16))
     return bytes_io.getvalue()
@@ -93,7 +144,18 @@ def convert_to_wav_bytes(audio_binary):
 
 ''' Smoothly combine audio segments using crossfade transitions." '''
 def combine_audio_segments(segments, crossfade_duration=0.16, sr=24000):
+    segments = [np.asarray(s, dtype=float) for s in segments if len(s) > 0]
+    if not segments:
+        return np.array([], dtype=float)
+    if len(segments) == 1:
+        return segments[0]
     window_length = int(sr * crossfade_duration)
+    # A segment shorter than the crossfade window would broadcast-fail
+    # against the full-length hanning window; shrink the effective window
+    # to the shortest segment instead of crashing.
+    window_length = min(window_length, min(len(s) for s in segments))
+    if window_length <= 0:
+        return np.concatenate(segments)
     hanning_window = np.hanning(2 * window_length)
     # Combine
     for i, segment in enumerate(segments):

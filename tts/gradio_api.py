@@ -27,7 +27,13 @@ LOCAL_SERVER_NAMES = {'127.0.0.1', 'localhost', '::1'}
 def model_worker(input_queue, output_queue, device_id):
     device = None
     if device_id is not None:
-        device = torch.device(f'cuda:{device_id}')
+        if torch.cuda.is_available():
+            device = torch.device(f'cuda:{device_id}')
+        else:
+            # Forcing CUDA on a CPU-only torch build would kill the worker
+            # during model construction (issue #97); fall back to CPU.
+            print(f"| Warning: CUDA_VISIBLE_DEVICES requested cuda:{device_id} but CUDA is not available; falling back to CPU.")
+            device = torch.device('cpu')
     infer_pipe = MegaTTS3DiTInfer(device=device)
 
     while True:
@@ -60,6 +66,12 @@ def main(inp_audio, inp_npy, inp_text, infer_timestep, p_w, t_w, processes, inpu
 
 
 def build_gradio_launch_kwargs():
+    # Gradio's launch() self-check issues an HTTP request to the local
+    # server via httpx; if HTTP(S)_PROXY is set without NO_PROXY covering
+    # loopback, that request goes through the proxy and fails with
+    # "connection refused" even though the server started (issue #129).
+    os.environ.setdefault('NO_PROXY', '127.0.0.1,localhost,::1')
+    os.environ.setdefault('no_proxy', '127.0.0.1,localhost,::1')
     server_name = os.environ.get('GRADIO_SERVER_NAME', '127.0.0.1')
     server_port = int(os.environ.get('GRADIO_SERVER_PORT', '7860'))
     username = os.environ.get('GRADIO_USERNAME')
@@ -90,9 +102,10 @@ if __name__ == '__main__':
     mp_manager = mp.Manager()
 
     devices = os.environ.get('CUDA_VISIBLE_DEVICES', '')
-    if devices != '':
-        devices = os.environ.get('CUDA_VISIBLE_DEVICES', '').split(",")
+    if devices not in ('', '-1'):
+        devices = devices.split(",")
     else:
+        # '' = unset (auto-detect in workers); '-1' = GPUs disabled.
         devices = None
     
     num_workers = 1

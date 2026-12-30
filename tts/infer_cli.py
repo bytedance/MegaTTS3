@@ -28,8 +28,9 @@ import pyloudnorm as pyln
 
 from tts.modules.ar_dur.commons.nar_tts_modules import LengthRegulator
 from tts.frontend_function import g2p, align, make_dur_prompt, dur_pred, prepare_inputs_for_dit
-from tts.utils.audio_utils.io import save_wav, to_wav_bytes, convert_to_wav_bytes, combine_audio_segments
+from tts.utils.audio_utils.io import save_wav, to_wav_bytes, convert_to_wav_bytes, combine_audio_segments, latent_path_for_wav, warn_if_ffmpeg_missing
 from tts.utils.commons.ckpt_utils import load_ckpt
+from tts.utils.commons.device_utils import autocast_for_device, precision_for_device, resolve_device, log_device_info
 from tts.utils.commons.hparams import set_hparams, hparams
 from tts.utils.text_utils.text_encoder import TokenTextEncoder
 from tts.utils.text_utils.split_text import chunk_text_chinese, chunk_text_english, chunk_text_chinesev2
@@ -71,9 +72,9 @@ def cut_wav(wav_path, max_len=28):
 
 class MegaTTS3DiTInfer():
     def __init__(
-            self, 
+            self,
             device=None,
-            ckpt_root='./checkpoints',
+            ckpt_root=None,
             dit_exp_name='diffusion_transformer',
             frontend_exp_name='aligner_lm',
             wavvae_exp_name='wavvae',
@@ -84,10 +85,17 @@ class MegaTTS3DiTInfer():
         ):
         self.sr = 24000
         self.fm = 8
-        if device is None:
-            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        device = resolve_device(device)
         self.device = device
-        self.precision = precision
+        # FP16 autocast is only safe on CUDA; CPU/other devices run FP32
+        # (issues #97/#101/#102).
+        self.precision = precision_for_device(device, precision)
+        log_device_info(device, self.precision)
+        warn_if_ffmpeg_missing()
+        if ckpt_root is None:
+            # Anchor to the repo root (parent of tts/) instead of the CWD, so
+            # launching from any directory finds ./checkpoints.
+            ckpt_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'checkpoints')
 
         # build models
         self.dit_exp_name = os.path.join(ckpt_root, dit_exp_name)
@@ -237,9 +245,15 @@ class MegaTTS3DiTInfer():
                 
                 inputs = prepare_inputs_for_dit(self, mel2ph_ref, mel2ph_pred, ph_ref, tone_ref, ph_pred, tone_pred, vae_latent)
                 # Speech dit inference
-                with torch.cuda.amp.autocast(dtype=self.precision, enabled=True):
+                with autocast_for_device(self.device, self.precision):
                     x = self.dit.inference(inputs, timesteps=time_step, seq_cfg_w=[p_w, t_w]).float()
-                
+                if not torch.isfinite(x).all():
+                    # A NaN/inf latent would otherwise decode to NaN audio and
+                    # be written out as digital silence (issue #104). Surface
+                    # it in the log and fall back to finite values.
+                    print(f"| Warning: non-finite DiT output in segment {seg_i} (text={text[:30]!r}); sanitizing.")
+                    x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
                 # WavVAE decode
                 x[:, :vae_latent.size(1)] = vae_latent
                 wav_pred = self.wavvae.decode(x)[0,0].to(torch.float32)
@@ -247,11 +261,16 @@ class MegaTTS3DiTInfer():
                 ''' Post-processing '''
                 # Trim prompt wav
                 wav_pred = wav_pred[vae_latent.size(1)*self.vae_stride*self.hop_size:].cpu().numpy()
-                # Norm generated wav to prompt wav's level
-                meter = pyln.Meter(self.sr)  # create BS.1770 meter
-                loudness_pred = self.loudness_meter.integrated_loudness(wav_pred.astype(float))
-                wav_pred = pyln.normalize.loudness(wav_pred, loudness_pred, self.loudness_prompt)
-                if np.abs(wav_pred).max() >= 1:
+                wav_pred = np.nan_to_num(wav_pred.astype(float), nan=0.0, posinf=0.0, neginf=0.0)
+                # Norm generated wav to prompt wav's level. Silent/near-silent
+                # segments (or a silent prompt) yield -inf loudness, and
+                # normalizing by -inf turns the segment into NaNs (issue #104),
+                # so only normalize when both loudness values are finite.
+                loudness_pred = self.loudness_meter.integrated_loudness(wav_pred)
+                if np.isfinite(loudness_pred) and np.isfinite(self.loudness_prompt):
+                    wav_pred = pyln.normalize.loudness(wav_pred, loudness_pred, self.loudness_prompt)
+                    wav_pred = np.nan_to_num(wav_pred, nan=0.0, posinf=0.0, neginf=0.0)
+                if wav_pred.size and np.abs(wav_pred).max() >= 1:
                     wav_pred = wav_pred / np.abs(wav_pred).max() * 0.95
 
                 # Apply hamming window
@@ -264,6 +283,7 @@ class MegaTTS3DiTInfer():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--input_wav', type=str)
+    parser.add_argument('--latent_file', type=str, default=None, help='Pre-extracted WaveVAE latent .npy (defaults to <input_wav stem>.npy)')
     parser.add_argument('--input_text', type=str)
     parser.add_argument('--output_dir', type=str)
     parser.add_argument('--time_step', type=int, default=32, help='Inference steps of Diffusion Transformer')
@@ -274,11 +294,18 @@ if __name__ == '__main__':
 
     infer_ins = MegaTTS3DiTInfer()
 
+    latent_file = args.latent_file or latent_path_for_wav(wav_path)
+    if not infer_ins.has_vae_encoder and not os.path.exists(latent_file):
+        raise FileNotFoundError(
+            f"WaveVAE encoder weights are not available locally, so a pre-extracted "
+            f"latent is required, but '{latent_file}' was not found. "
+            f"Pass --latent_file explicitly or place the .npy next to the .wav.")
+
     with open(wav_path, 'rb') as file:
         file_content = file.read()
 
     print(f"| Start processing {wav_path}+{input_text}")
-    resource_context = infer_ins.preprocess(file_content, latent_file=wav_path.replace('.wav', '.npy'))
+    resource_context = infer_ins.preprocess(file_content, latent_file=latent_file)
     wav_bytes = infer_ins.forward(resource_context, input_text, time_step=time_step, p_w=p_w, t_w=t_w)
 
     os.makedirs(out_path, exist_ok=True)

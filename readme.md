@@ -86,6 +86,16 @@ conda env config vars set PYTHONPATH="C:\path\to\MegaTTS3;%PYTHONPATH%" # For co
 set CUDA_VISIBLE_DEVICES=0 # Windows
 $env:CUDA_VISIBLE_DEVICES=0 # Powershell on Windows
 
+# Run from the repository root with module mode (recommended; avoids
+# "No module named 'tts'" errors — see issues #112/#96):
+# python -m tts.infer_cli --input_wav 'assets/English_prompt.wav' --input_text 'Hello world.' --output_dir ./gen
+# python -m tts.gradio_api   # then open http://127.0.0.1:7860/
+#
+# If Gradio prints a local URL but the browser/proxy says "connection refused"
+# (issue #129), your HTTP proxy is intercepting the loopback self-check.
+# In PowerShell set: $env:NO_PROXY="127.0.0.1,localhost,::1"; $env:no_proxy="127.0.0.1,localhost,::1"
+# and browse to http://127.0.0.1:7860/ (not 0.0.0.0).
+
 ```
 
 **Requirements (for Docker)**
@@ -127,30 +137,30 @@ The pretrained checkpoint can be found at [Google Drive](https://drive.google.co
 **Command-Line Usage (Standard)**
 ``` bash
 # p_w (intelligibility weight), t_w (similarity weight). Typically, prompt with more noises requires higher p_w and t_w
-python tts/infer_cli.py --input_wav 'assets/Chinese_prompt.wav'  --input_text "另一边的桌上,一位读书人嗤之以鼻道,'佛子三藏,神子燕小鱼是什么样的人物,李家的那个李子夜如何与他们相提并论？'" --output_dir ./gen
+python -m tts.infer_cli --input_wav 'assets/Chinese_prompt.wav'  --input_text "另一边的桌上,一位读书人嗤之以鼻道,'佛子三藏,神子燕小鱼是什么样的人物,李家的那个李子夜如何与他们相提并论？'" --output_dir ./gen
 
 # As long as audio volume and pronunciation are appropriate, increasing --t_w within reasonable ranges (2.0~5.0)
 # will increase the generated speech's expressiveness and similarity (especially for some emotional cases).
-python tts/infer_cli.py --input_wav 'assets/English_prompt.wav' --input_text 'As his long promised tariff threat turned into reality this week, top human advisers began fielding a wave of calls from business leaders, particularly in the automotive sector, along with lawmakers who were sounding the alarm.' --output_dir ./gen --p_w 2.0 --t_w 3.0
+python -m tts.infer_cli --input_wav 'assets/English_prompt.wav' --input_text 'As his long promised tariff threat turned into reality this week, top human advisers began fielding a wave of calls from business leaders, particularly in the automotive sector, along with lawmakers who were sounding the alarm.' --output_dir ./gen --p_w 2.0 --t_w 3.0
 ```
 **Command-Line Usage (for TTS with Accents)**
 ``` bash
 # When p_w (intelligibility weight) ≈ 1.0, the generated audio closely retains the speaker’s original accent. As p_w increases, it shifts toward standard pronunciation. 
 # t_w (similarity weight) is typically set 0–3 points higher than p_w for optimal results.
 # Useful for accented TTS or solving the accent problems in cross-lingual TTS.
-python tts/infer_cli.py --input_wav 'assets/English_prompt.wav' --input_text '这是一条有口音的音频。' --output_dir ./gen --p_w 1.0 --t_w 3.0
+python -m tts.infer_cli --input_wav 'assets/English_prompt.wav' --input_text '这是一条有口音的音频。' --output_dir ./gen --p_w 1.0 --t_w 3.0
 
-python tts/infer_cli.py --input_wav 'assets/English_prompt.wav' --input_text '这条音频的发音标准一些了吗？' --output_dir ./gen --p_w 2.5 --t_w 2.5
+python -m tts.infer_cli --input_wav 'assets/English_prompt.wav' --input_text '这条音频的发音标准一些了吗？' --output_dir ./gen --p_w 2.5 --t_w 2.5
 ```
 
 **Web UI Usage**
 ``` bash
 # We also support cpu inference, but it may take about 30 seconds (for 10 inference steps).
 # Local-only by default.
-python tts/gradio_api.py
+python -m tts.gradio_api
 
 # Remote exposure requires both a non-local bind address and explicit auth.
-GRADIO_SERVER_NAME=0.0.0.0 GRADIO_USERNAME=admin GRADIO_PASSWORD=change_me python tts/gradio_api.py
+GRADIO_SERVER_NAME=0.0.0.0 GRADIO_USERNAME=admin GRADIO_PASSWORD=change_me python -m tts.gradio_api
 ```
 
 ## Submodules
