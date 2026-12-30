@@ -57,6 +57,42 @@ def chunk_text_chinese(text, limit=60):
 
     return result
 
+def _hard_split_long_sentence(sentence, max_chars):
+    """Split a sentence longer than `max_chars` (utf-8 bytes) into pieces.
+
+    Splits on whitespace first so words stay intact; a single word longer
+    than the limit is sliced by characters. Without this, one long
+    punctuation-free sentence became a single oversized chunk, overflowed
+    the G2P model's 256-token generation budget, and lost its tail
+    (issue #83).
+    """
+    if len(sentence.encode("utf-8")) <= max_chars:
+        return [sentence]
+    pieces = []
+    current = ""
+    for word in sentence.split(" "):
+        candidate = word if not current else current + " " + word
+        if len(candidate.encode("utf-8")) <= max_chars:
+            current = candidate
+            continue
+        if current:
+            pieces.append(current)
+            current = ""
+        # Word itself may exceed the limit: slice it by characters.
+        while len(word.encode("utf-8")) > max_chars:
+            cut = max_chars
+            while cut > 0 and len(word[:cut].encode("utf-8")) > max_chars:
+                cut -= 1
+            if cut == 0:
+                cut = 1
+            pieces.append(word[:cut])
+            word = word[cut:]
+        current = word
+    if current:
+        pieces.append(current)
+    return pieces
+
+
 def chunk_text_english(text, max_chars=130):
     """
     Splits the input text into chunks, each with a maximum number of characters.
@@ -72,6 +108,10 @@ def chunk_text_english(text, max_chars=130):
     current_chunk = ""
     # Split the text into sentences based on punctuation followed by whitespace
     sentences = re.split(r"(?<=[;:,.!?])\s+|(?<=[；：，。！？])", text)
+    # Hard-split any single sentence that alone exceeds the limit, so no
+    # emitted chunk can overflow downstream model token budgets.
+    sentences = [piece for sentence in sentences
+                 for piece in _hard_split_long_sentence(sentence, max_chars)]
 
     for sentence in sentences:
         if len(current_chunk.encode("utf-8")) + len(sentence.encode("utf-8")) <= max_chars:
@@ -211,10 +251,21 @@ def chunk_text_chinesev2(text, limit=60, look_ahead_limit=30):
         ';': '；',
         ':': '：'
     }
-    
+
+    # Protect digit-internal '.'/',' (decimals and thousands separators,
+    # e.g. 3.50 / 1,234) from being rewritten into pause punctuation.
+    protected = []
+    def _protect(match):
+        protected.append(match.group(0))
+        return f'\ue000{len(protected) - 1}\ue001'
+
     for i in range(len(result)):
+        protected.clear()
+        result[i] = re.sub(r'\d[.,]\d', _protect, result[i])
         for eng_punc, cn_punc in punctuation_map.items():
             result[i] = result[i].replace(eng_punc, cn_punc)
+        for idx, original in enumerate(protected):
+            result[i] = result[i].replace(f'\ue000{idx}\ue001', original)
 
     return result
 
